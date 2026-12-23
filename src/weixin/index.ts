@@ -1,6 +1,6 @@
 import process from 'node:process'
 import { blue, green, red, yellow } from 'kolorist'
-import type { Browser, Page } from 'puppeteer'
+import type { Browser, ElementHandle, Page } from 'puppeteer'
 import puppeteer from 'puppeteer'
 import type { Ora } from 'ora'
 import ora from 'ora'
@@ -13,6 +13,49 @@ let page: Page
 
 let spinner: Ora
 let options: InputOptions
+/** 提审流程中的版本管理页（提审表单在新标签页打开） */
+let originPage: Page | null = null
+/** 提审流程中的提审表单页 */
+let submitFormPage: Page | null = null
+
+const VERSION_MANAGE_URL = 'https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage'
+/** 提审表单页在新标签页打开，URL 中包含该片段 */
+const SUBMIT_PAGE_URL_KEY = 'wxamp/wadevelopcode/get_class'
+
+/**
+ * 语义化选择器：只依赖稳定的业务 class / 文案，不依赖 nth-child 等位置路径
+ */
+const SEL = {
+  accountMenuItem: '.menu_box_account_info_item',
+  accountName: '.menu_box_account_info_name',
+  switchDialog: '.switch_account_dialog',
+  accountItem: '.switch_account_dialog .account_item',
+  /** 审核版本区块 */
+  reviewBox: '.mod_default_box.code_version_test',
+  /** 开发版本区块 */
+  devLog: '.mod_default_box.code_version_dev .code_version_log',
+  dialog: '.weui-desktop-dialog',
+} as const
+
+type ReviewVersionInfo = { version: string, status: string } | null
+
+/**
+ * 轮询等待条件满足
+ */
+async function waitFor(condition: () => Promise<boolean>, timeoutMs: number, intervalMs = 500): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  do {
+    try {
+      if (await condition())
+        return true
+    }
+    catch {
+      // 页面跳转期间 evaluate 可能失败，继续轮询
+    }
+    await sleep(intervalMs)
+  } while (Date.now() < deadline)
+  return false
+}
 
 /**
  * 通用重试机制
@@ -62,6 +105,18 @@ function isPageValid(): boolean {
 }
 
 /**
+ * 从 URL 中提取 token
+ */
+function getUrlToken(url: string): string | null {
+  try {
+    return new URL(url).searchParams.get('token')
+  }
+  catch {
+    return null
+  }
+}
+
+/**
  * 安全地导航到指定 URL
  */
 async function safeGoto(url: string, description = '页面导航'): Promise<void> {
@@ -98,17 +153,14 @@ async function getToken(): Promise<string> {
   if (!isPageValid())
     throw new Error('页面已关闭或无效')
 
-  const currentUrl = page.url()
-
   // 场景1: URL中有token参数
-  const urlToken = new URL(currentUrl).searchParams.get('token')
+  const urlToken = getUrlToken(page.url())
   if (urlToken)
     return urlToken
 
-  // 场景2: 从页面元素中获取token（登录后的首页）
+  // 场景2: 从页面链接中获取token
   try {
     const tokenFromPage = await page.evaluate(() => {
-      // 尝试从页面的链接中提取token
       const links = document.querySelectorAll('a[href*="token="]')
       for (const link of links) {
         const href = (link as HTMLAnchorElement).href
@@ -122,7 +174,7 @@ async function getToken(): Promise<string> {
     if (tokenFromPage)
       return tokenFromPage
   }
-  catch (error) {
+  catch {
     // 继续尝试其他方法
   }
 
@@ -130,89 +182,306 @@ async function getToken(): Promise<string> {
   spinner.info('等待页面跳转...')
   await sleep(3000)
 
-  const newUrl = page.url()
-  const newToken = new URL(newUrl).searchParams.get('token')
+  const newToken = getUrlToken(page.url())
   if (newToken)
     return newToken
-
-  // 场景4: 尝试从cookie或localStorage获取
-  try {
-    const tokenFromStorage = await page.evaluate((): string | null => {
-      // 尝试从localStorage获取
-      const localToken = localStorage.getItem('token')
-      if (localToken)
-        return localToken
-
-      // 尝试从全局变量获取
-      const win = window as Window & { token?: string }
-      return win.token || null
-    })
-
-    if (tokenFromStorage)
-      return tokenFromStorage
-  }
-  catch (error) {
-    // 继续
-  }
 
   throw new Error('无法获取token，请检查登录状态')
 }
 
 /**
- * 获取微信图片二维码
+ * 在可见的对话框中点击文字匹配的按钮
+ * @param buttonTexts 按钮文字（任一匹配即可）
+ * @param dialogText 对话框必须包含的文字，用于定位特定对话框
+ */
+async function clickDialogButton(buttonTexts: string[], dialogText?: string): Promise<boolean> {
+  if (!isPageValid())
+    return false
+  return page.evaluate(({ buttonTexts, dialogText }) => {
+    const isVisible = (el: Element) => (el as HTMLElement).offsetParent !== null
+    const dialogs = [...document.querySelectorAll('.weui-desktop-dialog')].filter(isVisible)
+    for (const dialog of dialogs) {
+      if (dialogText && !(dialog.textContent || '').includes(dialogText))
+        continue
+      const buttons = [...dialog.querySelectorAll('button, .weui-desktop-btn')]
+      const btn = buttons.find(b => buttonTexts.some(text => (b.textContent || '').includes(text)))
+      if (btn && isVisible(btn) && !(btn as HTMLButtonElement).disabled && !btn.classList.contains('weui-desktop-btn_disabled')) {
+        (btn as HTMLElement).click()
+        return true
+      }
+    }
+    return false
+  }, { buttonTexts, dialogText }).catch(() => false)
+}
+
+const QR_IMAGE_SELECTOR = 'img.login__type__container__scan__qrcode'
+const QR_FRAME_SELECTOR = '.login_frame.input_login'
+
+interface QrCodeState {
+  visible: boolean
+  loaded: boolean
+  src: string
+  /** 页面提示二维码已失效/过期 */
+  expired: boolean
+}
+
+/**
+ * 读取登录页二维码的当前状态
+ */
+async function getQrCodeState(): Promise<QrCodeState | null> {
+  if (!isPageValid())
+    return null
+  return page.evaluate(({ imgSel, frameSel }) => {
+    const img = document.querySelector<HTMLImageElement>(imgSel)
+    const frame = document.querySelector(frameSel)
+    if (!img || !frame)
+      return null
+    const style = getComputedStyle(img)
+    const rect = img.getBoundingClientRect()
+    const visible = style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0
+    const text = frame.textContent || ''
+    return {
+      visible,
+      loaded: img.complete && img.naturalWidth > 0,
+      src: img.getAttribute('src') || '',
+      expired: /失效|过期/.test(text),
+    }
+  }, { imgSel: QR_IMAGE_SELECTOR, frameSel: QR_FRAME_SELECTOR }).catch(() => null)
+}
+
+function isQrCodeReady(state: QrCodeState | null): state is QrCodeState {
+  return !!state && state.visible && state.loaded && !state.expired
+}
+
+/**
+ * 刷新二维码：优先点击「刷新」链接，否则点击二维码图片本身
+ */
+async function refreshQrCode(): Promise<void> {
+  const staleSrc = (await getQrCodeState())?.src || ''
+  await page.evaluate((frameSel) => {
+    const frame = document.querySelector(frameSel)
+    if (!frame)
+      return
+    const isVisible = (el: Element) => {
+      const style = getComputedStyle(el)
+      const rect = el.getBoundingClientRect()
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0
+    }
+    const refreshLink = [...frame.querySelectorAll('a, span, p, div')]
+      .find(el => isVisible(el) && el.children.length <= 1 && /刷新|重新获取/.test(el.textContent || ''))
+    const target = refreshLink || frame.querySelector('img.login__type__container__scan__qrcode')
+    ;(target as HTMLElement | null)?.click()
+  }, QR_FRAME_SELECTOR).catch(() => {})
+
+  // 刷新会重新请求二维码，需要等到图片 src 变化且新图加载完成
+  await waitFor(async () => {
+    const state = await getQrCodeState()
+    return isQrCodeReady(state) && state.src !== staleSrc
+  }, 15 * 1000, 300)
+}
+
+/**
+ * 确保登录页处于二维码登录模式
+ *
+ * 扫码区块里有两套内容：「微信快捷登录」（电脑端微信已登录时默认展示，内嵌本地 iframe）
+ * 和「扫码登录」（二维码图片，默认隐藏）。点击「扫码登录」链接后页面会重新请求一张二维码，
+ * 旧二维码随即作废，所以必须等到新图加载完成才能使用。
+ */
+async function ensureQrLogin(): Promise<void> {
+  // 登录页加载后的状态会变化：先短暂处于二维码模式（图片未加载），
+  // 若检测到电脑端微信已登录，约 1 秒后翻转为「快捷登录」模式，「扫码登录」链接此时才出现。
+  // 因此这里用一个状态机持续观察，而不是只判定一次。
+  const deadline = Date.now() + 20 * 1000
+  /** 最近一次点击「扫码登录」时二维码的 src，用于确认之后刷新出了新图 */
+  let clickedSrc: string | null = null
+  let everClicked = false
+
+  while (Date.now() < deadline) {
+    const state = await getQrCodeState()
+    if (state) {
+      if (isQrCodeReady(state) && (clickedSrc === null || state.src !== clickedSrc)) {
+        // 二维码可能先于模式翻转加载完成，需要确认状态稳定（几秒后仍是二维码模式）
+        await sleep(3000)
+        const settled = await getQrCodeState()
+        if (isQrCodeReady(settled) && settled.src === state.src)
+          return
+        continue
+      }
+
+      // 二维码不可见（如页面又翻转为快捷登录）：点击「扫码登录」切换
+      if (!state.visible) {
+        const clicked = await page.evaluate(() => {
+          const isVisible = (el: Element) => {
+            const style = getComputedStyle(el)
+            const rect = el.getBoundingClientRect()
+            return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0
+          }
+          const link = [...document.querySelectorAll<HTMLAnchorElement>('a.login__type__container__link_text')]
+            .find(el => isVisible(el) && (el.textContent || '').includes('扫码登录'))
+          if (!link)
+            return false
+          link.click()
+          return true
+        }).catch(() => false)
+        if (clicked) {
+          clickedSrc = state.src
+          everClicked = true
+        }
+      }
+    }
+    await sleep(300)
+  }
+
+  throw new Error(everClicked ? '切换到二维码登录失败' : '登录页未显示二维码，且找不到「扫码登录」切换入口')
+}
+
+/**
+ * 获取登录二维码并等待扫码登录
  */
 export async function getLoginScanCode(opts: InputOptions = options) {
   spinner = ora('正在获取登录二维码...').start()
-  browser = await puppeteer.launch({ headless: __DEV__ ? false : opts.headless })
+  browser = await puppeteer.launch({
+    headless: __DEV__ ? false : opts.headless,
+    // 页面跳转期间个别调用会挂起，缩短协议超时以便尽快失败并重试（默认 180 秒）
+    protocolTimeout: 30 * 1000,
+    // 可选：指定持久化的浏览器数据目录（环境变量 TINY_APP_USER_DATA_DIR），登录态可跨运行复用
+    ...(process.env.TINY_APP_USER_DATA_DIR ? { userDataDir: process.env.TINY_APP_USER_DATA_DIR } : {}),
+    args: [
+      '--lang=zh-CN',
+      // 禁止 Chrome 对后台/被遮挡的标签页暂停渲染：否则依赖渲染帧的操作
+      // （waitForSelector 轮询、ElementHandle.click 的可视性检测）会一直挂起
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
+    ],
+  })
   page = await browser.newPage()
   await page.setViewport(VIEWPORT)
-  await page.goto(WEIXIN_URL)
+  await page.goto(WEIXIN_URL, { waitUntil: 'load', timeout: 60000 })
+
+  // 使用持久化数据目录时可能 already 登录，公众平台会直接跳转到带 token 的后台
+  if (getUrlToken(page.url())) {
+    spinner.succeed('检测到已登录，跳过扫码')
+    return
+  }
+
   const imgSelector = '.login_frame.input_login'
-  const loginCode = await page.waitForSelector(imgSelector)
-  // await page.evaluate(() => {
-  //   return new Promise<void>((resolve, reject) => {
-  //     const el = document.querySelector<HTMLImageElement>('.login__type__container__scan__qrcode')
-  //     if (el) {
-  //       el.onload = () => resolve()
-  //       el.onerror = reject
-  //     }
-  //     else {
-  //       reject(new Error('登录失败'))
-  //     }
-  //   })
-  // })
+  await page.waitForSelector(imgSelector, { timeout: 30000 })
+
+  // 电脑端微信已登录时，登录页默认展示「快捷登录」，这里始终切换为二维码登录
+  await ensureQrLogin()
+
   const loginCodeImagePath = pathResolve('../cache/login-qr.png')
-  const getScanCode = async (): Promise<string> => {
-    await loginCode?.screenshot({ path: loginCodeImagePath, type: 'png' })
+  // 二维码会定期刷新，截图可能碰上页面跳转/元素失效，失败则重试
+  let printAttempts = 0
+  const printScanCode = async (): Promise<string> => {
+    if (printAttempts++ >= 5)
+      throw new Error('登录二维码识别失败，请重新运行')
+    // 页面可能在此期间翻转为「快捷登录」模式，截图前确认二维码仍然可见
+    if (!isQrCodeReady(await getQrCodeState()))
+      await ensureQrLogin()
     try {
+      const loginCode = await page.$(imgSelector)
+      if (!loginCode)
+        throw new Error('未找到登录二维码')
+      await loginCode.screenshot({ path: loginCodeImagePath, type: 'png' })
       return await showQrCodeToTerminal(loginCodeImagePath)
     }
-    catch (e) {
+    catch (error) {
+      // 期间已完成登录则无需再打印
+      if (getUrlToken(page.url()))
+        return ''
+      if (printAttempts >= 5)
+        throw error
       await sleep()
-      return getScanCode()
+      return printScanCode()
     }
   }
-  const scanCode = await getScanCode()
+  const scanCode = await printScanCode()
   spinner.succeed(yellow('请使用微信扫描二维码登录微信公众平台'))
   console.log(scanCode)
-  await page.waitForSelector('.weui-desktop-icon.weui-desktop-icon__success.weui-desktop-icon__large', { timeout: 0 })
+
+  // 扫码确认后页面会立即跳转到带 token 的后台页面，不再依赖页面上的"成功"图标
+  // （图标只闪现不到 1 秒，waitForSelector 会在跳转时挂死）
+  const loginDeadline = Date.now() + 5 * 60 * 1000
+  let loggedIn = false
+  while (Date.now() < loginDeadline) {
+    if (!isPageValid())
+      break
+    if (getUrlToken(page.url())) {
+      loggedIn = true
+      break
+    }
+
+    // 二维码过期后自动刷新并重新打印；页面翻转为「快捷登录」时重新切换
+    const state = await getQrCodeState()
+    if (state?.expired) {
+      spinner.info('二维码已失效，正在刷新...')
+      await refreshQrCode().catch(() => {})
+    }
+    else if (state && !state.visible) {
+      spinner.info('登录页切换为快捷登录模式，正在切回二维码登录...')
+      await ensureQrLogin().catch(() => {})
+    }
+    if (state && (state.expired || !state.visible) && isQrCodeReady(await getQrCodeState())) {
+      await printScanCode().then((code) => {
+        spinner.clear()
+        console.clear()
+        spinner.succeed(yellow('请使用微信扫描二维码登录微信公众平台'))
+        console.log(code)
+      }).catch(() => {})
+    }
+
+    await sleep(1000)
+  }
+  if (!loggedIn)
+    throw new Error('登录超时，请重新运行')
   spinner.succeed('扫码成功')
 
-  // 等待页面跳转到管理后台
+  // 等待后台首页渲染完成
   spinner.start('正在进入管理后台...')
-  await sleep(5000) // 等待页面完全加载
-
-  // 确保页面已经跳转到管理后台
-  const currentUrl = page.url()
-  if (!currentUrl.includes('mp.weixin.qq.com')) {
-    spinner.info('等待页面跳转...')
-    await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {
-      // 忽略超时错误
-    })
-    await sleep(3000)
-  }
-
+  const ready = await waitFor(async () => {
+    if (!isPageValid())
+      return false
+    return page.evaluate(sel => document.querySelectorAll(sel).length > 0, SEL.accountMenuItem).catch(() => false)
+  }, 30 * 1000, 500)
+  if (!ready)
+    throw new Error('进入管理后台失败，请重新运行')
   spinner.succeed('进入管理后台成功')
+}
+
+/**
+ * 打开「切换账号」弹窗
+ */
+async function openSwitchAccountDialog(): Promise<boolean> {
+  const clicked = await page.evaluate((sel) => {
+    const btn = [...document.querySelectorAll(sel)].find(el => el.textContent?.trim() === '切换账号') as HTMLElement | undefined
+    if (!btn)
+      return false
+    btn.click()
+    return true
+  }, SEL.accountMenuItem).catch(() => false)
+
+  if (!clicked)
+    return false
+
+  await page.waitForSelector(SEL.accountItem, { visible: true, timeout: 15000 })
+  return true
+}
+
+/**
+ * 关闭「切换账号」弹窗
+ */
+async function closeSwitchAccountDialog(): Promise<void> {
+  await page.evaluate(() => {
+    const dialog = document.querySelector('.switch_account_dialog')
+    if (!dialog)
+      return
+    // 优先点右上角关闭图标，其次点「取消」按钮
+    const closer = dialog.querySelector('.close_icon') || dialog.querySelector('.weui-desktop-btn_default')
+    ;(closer as HTMLElement | null)?.click()
+  }).catch(() => {})
+  await page.waitForSelector(SEL.switchDialog, { hidden: true, timeout: 5000 }).catch(() => page.keyboard.press('Escape'))
 }
 
 /**
@@ -226,75 +495,25 @@ export async function getAllAvailableAccounts(): Promise<AccountInfo[]> {
     if (!isPageValid())
       throw new Error('页面已关闭或无效')
 
-    // 等待页面加载完成
-    await sleep(2000)
+    await page.waitForSelector(SEL.accountMenuItem, { timeout: 20000 })
 
-    // 检查是否存在切换账号按钮
-    const switchAccountBtn = await page.$('#js_container_box > div.col_side.open.transparent > div > div.menu_box_other > div.menu_box_other_item_wrapper.account_info > div > div.menu_box_account_info > div.menu_box_account_info_item')
-
-    if (!switchAccountBtn) {
-      // 尝试其他可能的选择器
-      const altSwitchBtn = await page.$('.menu_box_account_info_item')
-      if (!altSwitchBtn) {
-        // 没有切换账号按钮，说明只有当前一个账号
-        const currentAccountName = await page.evaluate(() => {
-          const accountElement = document.querySelector('#js_container_box > div.col_side.open.transparent > div > div.menu_box_other > div.menu_box_other_item_wrapper.account_info > div > div.menu_box_account_info > div.menu_box_account_info_item')
-          return accountElement?.textContent?.trim() || '当前账号'
-        })
-
-        spinner.succeed('获取账号列表完成')
-        return [{
-          name: currentAccountName,
-          email: '',
-          index: 0,
-          display: currentAccountName,
-        }]
-      }
+    // 没有「切换账号」入口，说明只有当前一个账号
+    if (!(await openSwitchAccountDialog())) {
+      const currentAccountName = await page.evaluate(sel => document.querySelector(sel)?.textContent?.trim() || '当前账号', SEL.accountName)
+      spinner.succeed('获取账号列表完成')
+      return [{
+        name: currentAccountName,
+        email: '',
+        index: 0,
+        display: currentAccountName,
+      }]
     }
 
-    // 获取当前账号信息
-    const currentAccountName = await page.evaluate(() => {
-      const accountElement = document.querySelector('#js_container_box > div.col_side.open.transparent > div > div.menu_box_other > div.menu_box_other_item_wrapper.account_info > div > div.menu_box_account_info > div.menu_box_account_info_item')
-      return accountElement?.textContent?.trim() || '当前账号'
-    })
-
-    // 点击切换账号按钮
-    let clickSuccess = await page.evaluate(() => {
-      const btn = document.querySelector('#js_container_box > div.col_side.open.transparent > div > div.menu_box_other > div.menu_box_other_item_wrapper.account_info > div > div.menu_box_account_info > div.menu_box_account_info_item') as HTMLElement
-      if (btn) {
-        btn.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        setTimeout(() => btn.click(), 300)
-        return true
-      }
-      return false
-    })
-
-    // 如果主选择器失败，尝试备用选择器
-    if (!clickSuccess) {
-      clickSuccess = await page.evaluate(() => {
-        const btn = document.querySelector('.menu_box_account_info_item') as HTMLElement
-        if (btn) {
-          btn.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          setTimeout(() => btn.click(), 300)
-          return true
-        }
-        return false
-      })
-    }
-
-    if (!clickSuccess)
-      throw new Error('无法点击切换账号按钮')
-
-    await sleep(1500)
-
-    // 等待账号列表弹窗出现
-    const accountList = await page.waitForSelector('#app > div.switch_account_dialog > div > div.account_list', { timeout: 10000 })
-    if (!accountList)
-      throw new Error('未找到账号列表')
+    await sleep(500)
 
     // 获取所有可切换的账号
-    const accounts = await page.evaluate(() => {
-      const accountItems = document.querySelectorAll('#app > div.switch_account_dialog > div > div.account_list > div.account_item')
+    const accounts = await page.evaluate((sel) => {
+      const accountItems = document.querySelectorAll(sel)
       return Array.from(accountItems).map((item, index) => {
         const nameElement = item.querySelector('.account_name')
         const emailElement = item.querySelector('.account_email')
@@ -307,27 +526,12 @@ export async function getAllAvailableAccounts(): Promise<AccountInfo[]> {
           display: email ? `${name} (${email})` : name,
         }
       })
-    }, currentAccountName)
+    }, SEL.accountItem)
 
-    // 关闭账号选择弹窗（点击取消或空白区域）
-    await page.evaluate(() => {
-      const cancelBtn = document.querySelector('#app > div.switch_account_dialog .weui-desktop-btn_default')
-      if (cancelBtn) {
-        (cancelBtn as HTMLElement).click()
-      }
-      else {
-        // 如果没有取消按钮，点击遮罩层关闭
-        const overlay = document.querySelector('#app > div.switch_account_dialog')
-        if (overlay)
-          (overlay as HTMLElement).click()
-      }
-    })
+    await closeSwitchAccountDialog()
 
-    // 等待弹窗关闭
-    await page.waitForSelector('#app > div.switch_account_dialog', { hidden: true, timeout: 5000 }).catch(() => {
-      // 如果等待失败，尝试按ESC键关闭
-      return page.keyboard.press('Escape')
-    })
+    if (accounts.length === 0)
+      throw new Error('账号列表为空')
 
     spinner.succeed('获取账号列表完成')
     return accounts
@@ -351,81 +555,38 @@ export async function getAllAvailableAccounts(): Promise<AccountInfo[]> {
  */
 export async function switchToAccount(account: AccountInfo): Promise<boolean> {
   return retryOperation(async () => {
-    spinner.start('正在切换账号...')
+    spinner.start(`正在切换账号: ${account.display}...`)
 
     // 验证页面状态
     if (!isPageValid())
       throw new Error('页面已关闭或无效')
 
-    // 点击切换账号按钮
-    let clickSuccess = await page.evaluate(() => {
-      const btn = document.querySelector('#js_container_box > div.col_side.open.transparent > div > div.menu_box_other > div.menu_box_other_item_wrapper.account_info > div > div.menu_box_account_info > div.menu_box_account_info_item') as HTMLElement
-      if (btn) {
-        btn.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        setTimeout(() => btn.click(), 300)
-        return true
-      }
-      return false
-    })
+    if (!(await openSwitchAccountDialog()))
+      throw new Error('无法打开切换账号弹窗')
 
-    // 如果主选择器失败，尝试备用选择器
-    if (!clickSuccess) {
-      clickSuccess = await page.evaluate(() => {
-        const btn = document.querySelector('.menu_box_account_info_item') as HTMLElement
-        if (btn) {
-          btn.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          setTimeout(() => btn.click(), 300)
-          return true
-        }
-        return false
-      })
-    }
-
-    if (!clickSuccess)
-      throw new Error('无法点击切换账号按钮')
-
-    await sleep(1500)
-
-    // 等待账号列表弹窗出现
-    const accountList = await page.waitForSelector('#app > div.switch_account_dialog > div > div.account_list', { timeout: 10000 })
-    if (!accountList)
-      throw new Error('未找到账号列表')
-
-    await sleep(1000)
+    await sleep(500)
 
     // 点击选中的账号
-    await page.evaluate((index: number) => {
-      const accountItems = document.querySelectorAll('#app > div.switch_account_dialog > div > div.account_list > div.account_item')
-      const selectedItem = accountItems[index] as HTMLElement
-      if (selectedItem) {
-        selectedItem.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        setTimeout(() => {
-          selectedItem.click()
-        }, 300)
-      }
-    }, account.index)
+    const clicked = await page.evaluate((sel, index) => {
+      const selectedItem = document.querySelectorAll(sel)[index] as HTMLElement | undefined
+      if (!selectedItem)
+        return false
+      selectedItem.click()
+      return true
+    }, SEL.accountItem, account.index)
+    if (!clicked)
+      throw new Error(`未找到账号 ${account.display}`)
 
-    // 等待账号切换弹窗消失
-    try {
-      await page.waitForSelector('#app > div.switch_account_dialog', { hidden: true, timeout: 15000 })
-    }
-    catch (error) {
-      await page.waitForFunction(() => {
-        const dialog = document.querySelector('#app > div.switch_account_dialog')
-        const loadingElements = document.querySelectorAll('.loading')
-        const hasVisibleLoading = Array.from(loadingElements).some(el =>
-          (el as HTMLElement).style.display !== 'none' && (el as HTMLElement).offsetParent !== null,
-        )
-        return !dialog || !hasVisibleLoading
-      }, { timeout: 30000 })
-    }
+    // 切换后页面会重新加载（约 5~10 秒），以侧边栏显示的账号名为准
+    const switched = await waitFor(async () => {
+      if (!isPageValid() || !getUrlToken(page.url()))
+        return false
+      return page.evaluate((sel, name) => (document.querySelector(sel)?.textContent || '').includes(name), SEL.accountName, account.name).catch(() => false)
+    }, 30 * 1000, 500)
+    if (!switched)
+      throw new Error('切换账号超时')
 
-    await sleep(3000)
-
-    // 获取切换后的账号名称
-    const newAccountName = account.display
-
-    spinner.succeed(`账号切换成功: ${green(newAccountName)}`)
+    spinner.succeed(`账号切换成功: ${green(account.display)}`)
     return true
   }, `切换到账号 ${account.display}`, 2, 3000).catch((error) => {
     spinner.fail(`切换账号失败: ${(error as { message: string })?.message}`)
@@ -434,26 +595,31 @@ export async function switchToAccount(account: AccountInfo): Promise<boolean> {
 }
 
 /**
- * 跳转到版本列表
+ * 跳转到版本管理页面，并等待版本信息渲染完成
  */
 export async function jumpToVersions() {
   try {
     spinner.start('正在跳转到版本管理页面...')
 
     // 验证页面是否仍然打开
-    if (page.isClosed())
+    if (!isPageValid())
       throw new Error('页面已关闭，无法跳转到版本管理')
 
-    // 使用智能token获取函数
     const token = await getToken()
-
-    // 使用安全导航函数跳转到版本管理页面
-    const targetUrl = `https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${token}&lang=zh_CN`
-    await safeGoto(targetUrl, '跳转到版本管理页面')
+    await safeGoto(`${VERSION_MANAGE_URL}?token=${token}&lang=zh_CN`, '跳转到版本管理页面')
 
     // 验证页面是否成功跳转
     if (!page.url().includes('wacodepage'))
       throw new Error('页面跳转失败')
+
+    // 版本信息由接口异步渲染，通常需要 5~10 秒
+    const rendered = await waitFor(async () => {
+      if (!isPageValid())
+        return false
+      return page.evaluate(sel => document.querySelectorAll(sel).length > 0, SEL.devLog).catch(() => false)
+    }, 45 * 1000, 500)
+    if (!rendered)
+      spinner.warn('版本信息加载较慢，继续执行...')
 
     spinner.succeed('跳转到版本管理页面成功')
   }
@@ -464,44 +630,144 @@ export async function jumpToVersions() {
   }
 }
 
-async function getSubmitReviewButton() {
-  const submitReviewBtnSelector = '.mod_default_box.code_version_dev .code_version_log .weui-desktop-btn.weui-desktop-btn_primary'
-  let submitReviewBtn = await page.waitForSelector(submitReviewBtnSelector)
-  const codeVersions = await page.$$('.mod_default_box.code_version_dev .code_version_log')
-  // 优先选择体验版进行提交审核
-  if (codeVersions.length > 0) {
-    for await (const item of codeVersions) {
-      const hasExpVersionTag = await item.evaluate(el => el.querySelector('.js_show_exp_version') !== null)
-      if (hasExpVersionTag) {
-        submitReviewBtn = await item.$('.weui-desktop-btn.weui-desktop-btn_primary')
+/**
+ * 读取审核版本区块的信息（版本号 / 状态），没有审核版本时返回 null
+ */
+async function getReviewVersionInfo(): Promise<ReviewVersionInfo> {
+  if (!isPageValid())
+    return null
+  return page.evaluate((sel) => {
+    const box = document.querySelector(sel)
+    const log = box?.querySelector('.code_version_log')
+    if (!box || !log)
+      return null
 
-        // 如果找到体验版，重新获取该版本的详细信息
-        const expVersionInfo = await item.evaluate((el) => {
-          const versionElements = el.querySelectorAll('.simple_preview_item')
-          let versionNumber = ''
-
-          for (const element of versionElements) {
-            const label = element.querySelector('.simple_preview_label')
-            if (label && label.textContent?.includes('版本号')) {
-              const valueElement = element.querySelector('.simple_preview_value')
-              if (valueElement) {
-                const textContent = valueElement.textContent || ''
-                versionNumber = textContent.trim().split('\n')[0].trim()
-              }
-              break
-            }
-          }
-
-          return versionNumber
-        })
-
-        if (expVersionInfo)
-          spinner.info(`选择体验版进行提审: ${green(expVersionInfo)} (${blue('体验版')})`)
+    const items = Array.from(log.querySelectorAll('.code_version_log_hd .simple_preview_item'))
+    let version = ''
+    for (const item of items) {
+      if (item.querySelector('.simple_preview_label')?.textContent?.includes('版本号')) {
+        version = (item.querySelector('.simple_preview_value')?.textContent || '').trim().split('\n')[0].trim()
+        break
       }
     }
+
+    // 状态优先取状态标签，其次取「版本号」旁第二个 <p>
+    const statusTag = log.querySelector('.code_version_log_hd .status_tag')?.textContent?.trim()
+    const status = statusTag || items[0]?.querySelectorAll('p')[1]?.textContent?.trim() || '未知状态'
+    return { version, status }
+  }, SEL.reviewBox).catch(() => null)
+}
+
+/**
+ * 获取「提交审核」按钮，优先选择体验版所在的版本
+ */
+async function getSubmitReviewButton(): Promise<ElementHandle<Element> | null> {
+  await page.waitForSelector(SEL.devLog, { timeout: 30000 })
+  const codeVersions = await page.$$(SEL.devLog)
+  let target: ElementHandle<Element> | undefined = codeVersions[0]
+
+  // 优先选择体验版进行提交审核
+  for (const item of codeVersions) {
+    const hasExpVersionTag = await item.evaluate(el => el.querySelector('.js_show_exp_version') !== null)
+    if (!hasExpVersionTag)
+      continue
+
+    target = item
+    const expVersionInfo = await item.evaluate((el) => {
+      const versionElements = el.querySelectorAll('.simple_preview_item')
+      for (const element of versionElements) {
+        const label = element.querySelector('.simple_preview_label')
+        if (label?.textContent?.includes('版本号'))
+          return (element.querySelector('.simple_preview_value')?.textContent || '').trim().split('\n')[0].trim()
+      }
+      return ''
+    })
+    if (expVersionInfo)
+      spinner.info(`选择体验版进行提审: ${green(expVersionInfo)} (${blue('体验版')})`)
+    break
   }
 
-  return submitReviewBtn
+  if (!target)
+    return null
+
+  // 按钮组里还有下拉箭头按钮，只选文字为「提交审核」的那个
+  const buttons = await target.$$('.code_version_log_ft button.weui-desktop-btn_primary')
+  for (const button of buttons) {
+    const text = await button.evaluate(btn => btn.textContent || '')
+    if (text.includes('提交审核'))
+      return button
+  }
+  return buttons[0] ?? null
+}
+
+/**
+ * 等待提审表单页在新标签页打开
+ *
+ * 点击「下一步」后，微信可能依次弹出「代码审核进行安全测试提醒」「接口未配置在app.json中且无权限」
+ * 等确认框（每个都要加载几秒才出现），确认后才会打开表单页。
+ *
+ * 只接受本次新打开的标签页：批量处理时上一个账号可能残留旧的表单标签页，
+ * 不能按 URL 匹配到它，否则会切到一个早已不是表单的页面。
+ */
+async function waitForSubmitPage(knownPages: Set<Page>, timeoutMs = 90 * 1000): Promise<Page> {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    if (!isPageValid())
+      break
+
+    const pages = await browser.pages()
+    // 个别情况下表单页会在当前标签页内直接打开
+    const submitPage = page.url().includes(SUBMIT_PAGE_URL_KEY)
+      ? page
+      : pages.find(item => item.url().includes(SUBMIT_PAGE_URL_KEY) && !knownPages.has(item))
+    if (submitPage) {
+      // 新标签页可能处于后台，切到前台以保证页面正常渲染
+      await submitPage.bringToFront().catch(() => {})
+      // 等表单真正渲染出来（加载慢时可能需要十几秒）
+      const rendered = await waitFor(async () => {
+        if (submitPage.isClosed())
+          return false
+        return submitPage.evaluate(() => !!document.querySelector('.btn_primary')).catch(() => false)
+      }, 60 * 1000, 1000)
+      if (!rendered)
+        throw new Error('提审表单页加载失败（未出现提交按钮）')
+      return submitPage
+    }
+
+    // 代码审核进行安全测试提醒 -> 继续提交
+    if (await clickDialogButton(['继续提交'], '代码审核进行安全测试提醒')) {
+      spinner.info('已确认「代码审核进行安全测试提醒」')
+      await sleep(1000)
+      continue
+    }
+
+    // 接口未配置在app.json文件中且无权限 -> 勾选协议后继续提交
+    const handled = await page.evaluate(() => {
+      const isVisible = (el: Element) => (el as HTMLElement).offsetParent !== null
+      const dialog = [...document.querySelectorAll('.weui-desktop-dialog')].find(d => isVisible(d) && (d.textContent || '').includes('接口未配置在app.json'))
+      if (!dialog)
+        return false
+      const checkbox = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')
+      if (checkbox && !checkbox.checked) {
+        ;(checkbox.closest('label') as HTMLElement | null)?.click()
+        return true
+      }
+      const btn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => (b.textContent || '').includes('继续提交'))
+      if (btn && !btn.disabled) {
+        btn.click()
+        return true
+      }
+      return false
+    }).catch(() => false)
+    if (handled) {
+      spinner.info('已确认「接口未配置在app.json文件中且无权限」')
+      await sleep(1000)
+      continue
+    }
+
+    await sleep(1000)
+  }
+  throw new Error('获取提交审核页面失败')
 }
 
 /**
@@ -513,136 +779,145 @@ export async function jumpToConfirmPage() {
     spinner.fail('未找到提交审核按钮')
     throw new Error('未找到提交审核按钮')
   }
+
   const isSubmitReviewBtnDisabled = await submitReviewBtn.evaluate(btn => btn.classList.contains('weui-desktop-btn_disabled'))
+
   // 判断是否有提交审核中的版本
-  const testVersion = await page.$('.mod_default_bd.default_box.test_version')
-  if (testVersion && !await testVersion.evaluate(el => el.textContent?.includes('你暂无提交审核的版本或者版本已发布上线'))) {
-    if (!options.forceSubmit) {
-      spinner.stop()
-      const result: prompts.Answers<'forceSubmit'> = await prompts([
-        {
-          type: 'confirm',
-          name: 'forceSubmit',
-          message: '当前已存在版本，是否继续强制提交审核？',
-          initial: false,
-        },
-      ], {
-        onCancel,
-      })
-      if (!result.forceSubmit) {
-        spinner.info('用户取消提审操作')
-        throw new Error('用户取消提审')
-      }
-      else {
-        spinner.start()
-      }
+  const reviewVersion = await getReviewVersionInfo()
+  if (reviewVersion && !options.forceSubmit) {
+    spinner.stop()
+    const result: prompts.Answers<'forceSubmit'> = await prompts([
+      {
+        type: 'confirm',
+        name: 'forceSubmit',
+        message: `当前已存在审核版本 ${reviewVersion.version}（${reviewVersion.status}），是否继续强制提交审核？`,
+        initial: false,
+      },
+    ], {
+      onCancel,
+    })
+    if (!result.forceSubmit) {
+      spinner.info('用户取消提审操作')
+      throw new Error('用户取消提审')
+    }
+    else {
+      spinner.start()
     }
   }
+
   if (isSubmitReviewBtnDisabled) {
-    // 撤回
+    // 按钮禁用时需要先撤回审核：点击下拉中的「撤回审核」并确认
     await page.evaluate(() => {
-      const el: HTMLButtonElement | null = document.querySelector('.mod_default_bd.default_box.test_version .weui-desktop-dropdown__list-ele__text')
-      el!.click()
+      const items = [...document.querySelectorAll('.mod_default_box.code_version_test .weui-desktop-dropdown__list-ele__text')]
+      const el = items.find(item => item.textContent?.includes('撤回')) as HTMLElement | undefined
+      el?.click()
     })
-    await sleep()
-    const confirm = await page.$('body > div:nth-child(9) > div.weui-desktop-dialog__wrp.self-weui-modal > div > div.weui-desktop-dialog__ft > div > div:nth-child(2) > button')
-    await confirm?.click()
+    const confirmed = await waitFor(async () => clickDialogButton(['确定', '确认']), 10 * 1000, 500)
+    if (!confirmed)
+      throw new Error('撤回审核失败：未找到确认弹窗')
+
+    spinner.info('已撤回之前的审核版本')
     await sleep(2000)
     submitReviewBtn = await getSubmitReviewButton()
+    if (!submitReviewBtn)
+      throw new Error('未找到提交审核按钮')
   }
-  await submitReviewBtn!.click()
+
+  // 记录已有标签页，之后只把「新开」的标签页当作提审表单页
+  const knownPages = new Set(await browser.pages())
+  await page.bringToFront().catch(() => {})
+
+  // 用 DOM click：ElementHandle.click() 依赖渲染帧做可视性检测，页面不可见时会挂起
+  await submitReviewBtn.evaluate(btn => (btn as HTMLElement).click())
   spinner.start('正在提交审核中...')
-  const agreeCheckbox = await page.waitForSelector('.weui-desktop-icon-checkbox', { visible: true })
-  const nextStepBtn = await page.waitForSelector('.code_submit_dialog .weui-desktop-btn.weui-desktop-btn_primary', { visible: true })
+
+  // 须知弹窗会先显示「加载中」约 10 秒，之后才出现复选框和「下一步」
+  const agreeCheckbox = await page.waitForSelector('.weui-desktop-icon-checkbox', { visible: true, timeout: 60 * 1000 })
+  const nextStepBtn = await page.waitForSelector('.code_submit_dialog .weui-desktop-btn.weui-desktop-btn_primary', { visible: true, timeout: 30 * 1000 })
   if (!agreeCheckbox || !nextStepBtn)
-    throw new Error('未找阅读并了解平台审核规则')
-  await agreeCheckbox.click()
-  await nextStepBtn.click()
+    throw new Error('未找到「已阅读并了解平台审核规则」须知弹窗')
+  await agreeCheckbox.evaluate(el => (el as HTMLElement).click())
+  await sleep(300)
+  await nextStepBtn.evaluate(btn => (btn as HTMLElement).click())
 
-  // 代码审核进行安全测试提醒, 操作继续提交
-  await page.evaluate(() => {
-    const dialogs = [...document.querySelectorAll('.weui-desktop-dialog')].reverse()
-    for (const dialog of dialogs) {
-      if (dialog.querySelector('h4')?.textContent === '代码审核进行安全测试提醒') {
-        dialog.querySelector<HTMLButtonElement>('.weui-desktop-btn_primary')?.click()
-        break
-      }
-    }
-  })
+  // 等待提审表单页在新标签页打开（中途自动处理各类确认弹窗）
+  const submitPage = await waitForSubmitPage(knownPages)
 
-  // 关闭当前页面
-  await sleep(2000)
-  await page.close()
-  await sleep(2000)
-  // 切换提交审核页面
-  const pages = await browser.pages()
-  let flag = false
-  for (const item of pages) {
-    if (item.url().includes('wxamp/wadevelopcode/get_class')) {
-      page = item
-      flag = true
-      break
-    }
+  // 保留版本管理页（提审完成后还要用它继续下一个账号），切换到提审表单页
+  if (submitPage === page) {
+    // 表单在当前标签页内打开：另开一个标签页，作为之后返回版本管理页的载体
+    originPage = await browser.newPage()
+    void originPage.setViewport(VIEWPORT)
   }
+  else {
+    originPage = page
+  }
+  submitFormPage = submitPage
+  page = submitPage
   void page.setViewport(VIEWPORT)
-  if (!flag)
-    throw new Error('获取提交审核页面失败')
+}
+
+/**
+ * 提审结束后：关闭表单标签页，切回版本管理页
+ */
+async function returnFromSubmitPage(): Promise<void> {
+  // 表单页 URL 中带有 token，可供新开的空白标签页导航使用
+  const token = isPageValid() ? getUrlToken(page.url()) : null
+  if (submitFormPage && !submitFormPage.isClosed())
+    await submitFormPage.close().catch(() => {})
+  if (originPage && !originPage.isClosed())
+    page = originPage
+  originPage = null
+  submitFormPage = null
+  if (!isPageValid())
+    throw new Error('版本管理页面已关闭')
+  await page.bringToFront().catch(() => {})
+  // 表单在当前标签页内打开时，originPage 是新开的空白页，需要导航到版本管理页
+  if (!getUrlToken(page.url()) && token)
+    await safeGoto(`${VERSION_MANAGE_URL}?token=${token}&lang=zh_CN`, '打开版本管理页面')
 }
 
 /**
  * 去提交审核
  */
 export async function toSubmitAudit() {
-  const submitBtn = await page.waitForSelector('.btn_primary')
-  await sleep(200)
+  const submitBtn = await page.waitForSelector('.btn_primary', { visible: true, timeout: 30 * 1000 })
   if (!submitBtn)
-    throw new Error('获取提交审核失败')
-  await submitBtn.click()
-  await page.waitForSelector('.msg_icon_wrp .icon_msg.success')
-  const msg = await page.evaluate(() => {
-    return document.querySelector('.msg_content')?.innerHTML
-  })
-  if (msg?.includes('已提交审核'))
-    spinner.succeed('提交审核成功')
-  else
-    throw new Error('提交审核失败')
+    throw new Error('获取提交审核按钮失败')
+  await sleep(500)
+  // 用 DOM click 代替 ElementHandle.click()：后者点击前依赖渲染帧做可视性检测，页面不可见时会挂起
+  await submitBtn.evaluate(btn => (btn as HTMLElement).click())
+
+  // 可能出现「确认提交审核」等二次确认弹窗，出现则自动确认
+  const success = await waitFor(async () => {
+    if (await page.evaluate(() => !!document.querySelector('.msg_icon_wrp .icon_msg.success')).catch(() => false))
+      return true
+    if (await clickDialogButton(['继续提交']))
+      spinner.info('已确认提交提示')
+    return false
+  }, 60 * 1000, 1000)
+  if (!success)
+    throw new Error('提交审核失败：未检测到「已提交审核」')
+
+  const msg = await page.evaluate(() => document.querySelector('.msg_content')?.textContent || '')
+  if (!msg.includes('已提交审核'))
+    throw new Error(`提交审核失败: ${msg}`)
+
+  spinner.succeed('提交审核成功')
 }
 
 /**
  * 检查审核版本状态
  */
-export async function checkReviewStatus(): Promise<{ version: string, status: string } | null> {
+export async function checkReviewStatus(): Promise<ReviewVersionInfo> {
   try {
     spinner.start('正在检查审核版本状态...')
-
-    // 等待页面加载
-    await sleep(5000)
-
-    // 检查是否存在审核版本
-    const reviewVersionElement = await page.$('#js_container_box > div.col_main > div > div:nth-child(4) > div.main_bd > span > div.code_mod.mod_default_box.code_version_test > div.mod_default_bd.default_box.test_version > div > div > div.code_version_log_hd > div > p.simple_preview_value')
-
-    if (!reviewVersionElement) {
+    const info = await getReviewVersionInfo()
+    if (!info)
       spinner.info('当前没有审核版本')
-      return null
-    }
-
-    // 获取版本号
-    const version = await page.evaluate((el) => {
-      return el?.textContent?.trim() || ''
-    }, reviewVersionElement)
-
-    // 获取状态
-    const statusElement = await page.$('#js_container_box > div.col_main > div > div:nth-child(4) > div.main_bd > span > div.code_mod.mod_default_box.code_version_test > div.mod_default_bd.default_box.test_version > div > div > div.code_version_log_hd > div > p:nth-child(3) > span.status_tag')
-
-    let status = '未知状态'
-    if (statusElement) {
-      status = await page.evaluate((el) => {
-        return el?.textContent?.trim() || '未知状态'
-      }, statusElement)
-    }
-
-    spinner.succeed(`审核版本检查完成`)
-    return { version, status }
+    else
+      spinner.succeed('审核版本检查完成')
+    return info
   }
   catch (error) {
     spinner.fail(`检查审核版本状态失败: ${(error as { message: string })?.message}`)
@@ -651,51 +926,152 @@ export async function checkReviewStatus(): Promise<{ version: string, status: st
 }
 
 /**
+ * 在扫码验证弹窗中查找二维码图片
+ *
+ * 二维码由微前端（wujie）渲染在 shadow DOM 中，普通选择器无法穿透，需要递归查找
+ */
+async function findReleaseQrCode(): Promise<{ x: number, y: number, width: number, height: number } | null> {
+  if (!isPageValid())
+    return null
+  return page.evaluate(() => {
+    const collect = (root: Node, out: HTMLElement[]) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+      let node = walker.nextNode() as Element | null
+      while (node) {
+        if (node instanceof HTMLImageElement || node instanceof HTMLCanvasElement)
+          out.push(node)
+        if (node.shadowRoot)
+          collect(node.shadowRoot, out)
+        node = walker.nextNode() as Element | null
+      }
+      return out
+    }
+
+    const containers = [...document.querySelectorAll('#qrcheck-caas-dialog, .qrcheck_dialog_simple, .weui-desktop-dialog__wrp')]
+      .filter(el => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0)
+
+    const candidates: HTMLElement[] = []
+    for (const container of containers)
+      collect(container, candidates)
+
+    const isQrLike = (el: HTMLElement) => {
+      if (el instanceof HTMLCanvasElement)
+        return true
+      const img = el as HTMLImageElement
+      if (img.naturalWidth < 100 || img.naturalHeight < 100)
+        return false
+      // 优先选择二维码区域的图片，避免误选 logo 等小图
+      return /qr|code/i.test(el.className + el.parentElement?.className) || img.naturalWidth >= 160
+    }
+
+    const target = candidates.find(el => /qr|code/i.test(el.className + el.parentElement?.className)) || candidates.find(isQrLike)
+    if (!target)
+      return null
+    const rect = target.getBoundingClientRect()
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+  }).catch(() => null)
+}
+
+/**
  * 去发布
  */
 export async function toRelease() {
-  const statusEle = await page.waitForSelector('#js_container_box > div.col_main > div > div:nth-child(4) > div.main_bd > span > div.code_mod.mod_default_box.code_version_test > div.mod_default_bd.default_box.test_version > div > div > div.code_version_log_hd > div > p:nth-child(3) > span')
-  // 检查审核状态
-  const statusText = await page.evaluate((el) => {
-    return el?.innerHTML
-  }, statusEle)
-  if (statusText !== '审核通过待发布') {
-    spinner.fail(statusText)
-    throw new Error(statusText)
+  const info = await getReviewVersionInfo()
+  if (!info)
+    throw new Error('当前没有审核版本')
+  if (!info.status.includes('审核通过')) {
+    spinner.fail(info.status)
+    throw new Error(info.status)
   }
-  const submitBtn = await page.waitForSelector('#js_container_box > div.col_main > div > div:nth-child(4) > div.main_bd > span > div.code_mod.mod_default_box.code_version_test > div.mod_default_bd.default_box.test_version > div > div > div.code_version_log_ft > div > div.weui-desktop-popover__wrp > span > div > button')
-  // 点击提交审核
-  await submitBtn?.click()
-  const submitConfirm = await page.waitForSelector('#js_container_box > div.col_main > div > div:nth-child(4) > div:nth-child(9) > div.weui-desktop-dialog__wrp.self-weui-modal > div > div.weui-desktop-dialog__ft > div > div:nth-child(1) > button')
-  await submitConfirm?.click()
+  spinner.info(`审核版本 ${info.version} ${green(info.status)}`)
+
+  // 点击审核版本区块中的「发布」按钮
+  const clicked = await page.evaluate((sel) => {
+    const box = document.querySelector(sel)
+    const buttons = [...(box?.querySelectorAll<HTMLButtonElement>('.code_version_log_ft button') || [])]
+    // 必须明确是「发布」按钮，避免误点「撤回审核」等其它主按钮
+    const btn = buttons.find(b => (b.textContent || '').includes('发布') && !(b.textContent || '').includes('撤'))
+    if (!btn)
+      return false
+    btn.click()
+    return true
+  }, SEL.reviewBox)
+  if (!clicked)
+    throw new Error('未找到发布按钮')
+
+  // 确认发布
+  const confirmed = await waitFor(async () => clickDialogButton(['确定', '确认', '发布']), 10 * 1000, 500)
+  if (!confirmed)
+    spinner.warn('未找到发布确认弹窗，继续尝试获取二维码')
+
+  // 等待扫码验证弹窗中的二维码出现
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {})
+  const found = await waitFor(async () => !!(await findReleaseQrCode()), 60 * 1000, 1000)
+  const rect = found ? await findReleaseQrCode() : null
+  if (!rect)
+    throw new Error('获取发布二维码失败')
 
   const releaseCodeImagePath = pathResolve('../cache/release.png')
-  const codeEle = await page.waitForSelector('#js_container_box > div.col_main > div > div:nth-child(4) > div.qrcheck_dialog_simple > div.weui-desktop-dialog__wrp.self-weui-modal > div > div.weui-desktop-dialog__bd > div > div > div > div.weui-desktop-qrcheck__qrcode-area > div > img')
-  await page.evaluate((el) => {
-    return new Promise((resolve, reject) => {
-      if (el) {
-        el.onload = resolve
-        el.onerror = reject
-      }
-      else {
-        reject(new Error('获取发布二维码失败'))
-      }
-    })
-  }, codeEle)
-  await codeEle?.screenshot({ path: releaseCodeImagePath, type: 'png' })
+  // captureBeyondViewport 会改变视口并使固定定位的弹窗位移，导致裁剪区域错位
+  await page.screenshot({ path: releaseCodeImagePath, type: 'png', clip: rect, captureBeyondViewport: false })
+
   spinner.clear()
   console.clear()
   spinner.succeed(yellow('请使用微信扫描二维码发布'))
-  console.log(await showQrCodeToTerminal(releaseCodeImagePath))
-  const result = await page.waitForSelector('#js_container_box > div.col_main > div > div:nth-child(4) > div.main_bd > span > div.code_mod.mod_default_box.code_version_test > div.mod_default_bd.default_box.test_version > div > div > p')
-  if (result)
-    spinner.succeed('发布成功')
+  let scanCode = await showQrCodeToTerminal(releaseCodeImagePath).catch(() => null)
+  if (!scanCode) {
+    // 单张图片识别失败时，退回整个弹窗区域再试一次
+    const dialogRect = await page.evaluate(() => {
+      const dialog = [...document.querySelectorAll('#qrcheck-caas-dialog .weui-desktop-dialog, .qrcheck_dialog_simple .weui-desktop-dialog')]
+        .find(el => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0)
+      if (!dialog)
+        return null
+      const r = dialog.getBoundingClientRect()
+      return { x: r.x, y: r.y, width: r.width, height: r.height }
+    }).catch(() => null)
+    if (dialogRect) {
+      await page.screenshot({ path: releaseCodeImagePath, type: 'png', clip: dialogRect, captureBeyondViewport: false })
+      scanCode = await showQrCodeToTerminal(releaseCodeImagePath).catch(() => null)
+    }
+  }
+  if (!scanCode)
+    throw new Error('发布二维码识别失败，请重新运行')
+  console.log(scanCode)
+
+  // 扫码确认后，审核版本区块会消失
+  const released = await waitFor(async () => {
+    if (!isPageValid())
+      return false
+    return page.evaluate((sel) => {
+      const box = document.querySelector(sel)
+      if (!box)
+        return true
+      return !box.querySelector('.code_version_log') || /已发布|发布成功/.test(box.textContent || '')
+    }, SEL.reviewBox).catch(() => false)
+  }, 10 * 60 * 1000, 1000)
+  if (!released)
+    throw new Error(`发布未完成（等待超时），当前审核版本状态: ${(await getReviewVersionInfo())?.status || '未知'}`)
+
+  spinner.succeed('发布成功')
+}
+
+/**
+ * 返回版本管理页面，为下一个账号做准备
+ */
+async function backToVersions() {
+  await retryOperation(async () => {
+    if (!isPageValid())
+      throw new Error('页面已关闭')
+
+    const token = await getToken()
+    await safeGoto(`${VERSION_MANAGE_URL}?token=${token}&lang=zh_CN`, '返回版本管理页面')
+  }, '返回版本管理页面', 2, 2000)
 }
 
 /**
  * 对单个账号执行操作
  */
-async function performOperationForAccount(account: AccountInfo, actionType: ACTION): Promise<boolean | { version: string, status: string } | null> {
+async function performOperationForAccount(account: AccountInfo, actionType: ACTION): Promise<boolean | ReviewVersionInfo> {
   try {
     spinner.info(`开始处理账号: ${green(account.display)}`)
 
@@ -715,69 +1091,34 @@ async function performOperationForAccount(account: AccountInfo, actionType: ACTI
       await jumpToVersions()
     }
 
+    let result: boolean | ReviewVersionInfo = true
+
     if (actionType === ACTION.REVIEW) {
       await jumpToConfirmPage()
       await toSubmitAudit()
+      // 关闭提审表单标签页，切回版本管理页，避免残留旧标签页影响下一个账号
+      await returnFromSubmitPage()
       spinner.succeed(`✅ 账号 ${green(account.display)} 提审操作完成`)
-
-      // 跳转回版本管理页面，为下一个账号做准备
-      await retryOperation(async () => {
-        if (!isPageValid())
-          throw new Error('页面已关闭')
-
-        const token = await getToken()
-        await safeGoto(`https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${token}&lang=zh_CN`, '返回版本管理页面')
-      }, '返回版本管理页面', 2, 2000)
-
-      return true
     }
     else if (actionType === ACTION.RELEASE) {
       await toRelease()
       spinner.succeed(`✅ 账号 ${green(account.display)} 发布操作完成`)
-
-      // 跳转回版本管理页面，为下一个账号做准备
-      await retryOperation(async () => {
-        if (!isPageValid())
-          throw new Error('页面已关闭')
-
-        const token = await getToken()
-        await safeGoto(`https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${token}&lang=zh_CN`, '返回版本管理页面')
-      }, '返回版本管理页面', 2, 2000)
-
-      return true
     }
     else if (actionType === ACTION.INSPECT) {
-      const reviewStatus = await checkReviewStatus()
+      result = await checkReviewStatus()
       spinner.succeed(`✅ 账号 ${green(account.display)} 自检操作完成`)
-
-      // 跳转回版本管理页面，为下一个账号做准备
-      await retryOperation(async () => {
-        if (!isPageValid())
-          throw new Error('页面已关闭')
-
-        const token = await getToken()
-        await safeGoto(`https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${token}&lang=zh_CN`, '返回版本管理页面')
-      }, '返回版本管理页面', 2, 2000)
-
-      return reviewStatus
     }
 
     // 跳转回版本管理页面，为下一个账号做准备
-    await retryOperation(async () => {
-      if (!isPageValid())
-        throw new Error('页面已关闭')
+    await backToVersions()
 
-      const token = new URL(page.url()).searchParams.get('token')
-      if (!token)
-        throw new Error('无法获取token')
-
-      await safeGoto(`https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${token}&lang=zh_CN`, '返回版本管理页面')
-    }, '返回版本管理页面', 2, 2000)
-
-    return true
+    return result
   }
   catch (error) {
     const errorMessage = (error as { message: string })?.message || '未知错误'
+
+    // 提审中途失败时，关闭残留的表单标签页并切回版本管理页
+    await returnFromSubmitPage().catch(() => {})
 
     if (errorMessage.includes('用户取消')) {
       spinner.warn(`账号 ${account.display} 操作被用户取消`)
@@ -877,7 +1218,7 @@ export default async function weixinRobot(opts: InputOptions) {
 
         if (options.action === ACTION.INSPECT) {
           // 自检模式的特殊处理
-          if (result && typeof result === 'object' && 'version' in result) {
+          if (result && typeof result === 'object') {
             results.inspectResults.push({
               account,
               version: result.version,
